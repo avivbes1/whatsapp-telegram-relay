@@ -1,0 +1,11 @@
+# Secrets and state — NEVER commit (repo may have a public mirror).
+node_modules/
+*.env
+.env
+relay.db
+relay.db-*
+*.sqlite
+session
+*.session
+data/
+*.log

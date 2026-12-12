@@ -1,0 +1,19 @@
+{
+  "name": "instinct-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WhatsApp <-> Telegram relay for Instinct. No AI model anywhere.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "login": "node scripts/login.js",
+    "test": "node test/run-all.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.9.0",
+    "telegram": "^2.26.22"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
