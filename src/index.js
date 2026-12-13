@@ -62,7 +62,11 @@ async function main() {
         if (parsed.from && config.whatsapp.relayGroupJid && parsed.from !== config.whatsapp.relayGroupJid) {
           return json(403, { ok: false, error: 'not the relay group' });
         }
-        const disposition = await relay.handleWaInbound(parsed);
+        // A reaction event (kind:'reaction') mirrors a WA reaction onto Telegram;
+        // everything else is an ordinary inbound message.
+        const disposition = parsed.kind === 'reaction'
+          ? await relay.handleWaReaction(parsed)
+          : await relay.handleWaInbound(parsed);
         return json(200, { ok: true, disposition });
       }
       return json(404, { ok: false, error: 'not found' });

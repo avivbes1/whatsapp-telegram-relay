@@ -22,6 +22,22 @@ class NotLoggedInError extends Error {
   constructor(msg) { super(msg); this.name = 'NotLoggedInError'; }
 }
 
+/** Thrown when an emoji isn't one of Telegram's available reactions. */
+class UnsupportedReactionError extends Error {
+  constructor(emoji) { super(`"${emoji}" isn't an available Telegram reaction`); this.name = 'UnsupportedReactionError'; this.code = 'UNSUPPORTED_REACTION'; }
+}
+
+/**
+ * Telegram reaction emoticons are a fixed, tone-neutral set: no variation
+ * selector (U+FE0F) and no skin-tone modifier (U+1F3FB–U+1F3FF). WhatsApp sends
+ * both (e.g. ❤️ = U+2764 U+FE0F -> Telegram ❤ = U+2764; 👍🏽 = U+1F44D U+1F3FD ->
+ * Telegram 👍 = U+1F44D). Strip both so any color/variant maps to the base. ZWJ
+ * (U+200D) sequences are preserved — only the standalone modifiers are removed.
+ */
+function normalizeReactionEmoji(s) {
+  return String(s == null ? '' : s).replace(/[\u{1F3FB}-\u{1F3FF}️]/gu, '');
+}
+
 function readSession(sessionFile) {
   try { return fs.readFileSync(sessionFile, 'utf8').trim(); } catch (_) { return ''; }
 }
@@ -61,7 +77,38 @@ class TelegramRelay {
     }
     this.me = await this.client.getMe();
     await this._pinPeer();
+    await this._loadAllowedReactions();
     return this;
+  }
+
+  /**
+   * Cache the emoticons Telegram offers as reactions (VS16-free). The pinned
+   * bot chat inherits the default (all of them). If the fetch fails we leave the
+   * cache null and fall back to best-effort normalization at react time.
+   */
+  async _loadAllowedReactions() {
+    try {
+      const res = await this.client.invoke(new Api.messages.GetAvailableReactions({ hash: 0 }));
+      const set = new Set();
+      for (const r of (res.reactions || [])) { if (!r.inactive && r.reaction) set.add(r.reaction); }
+      this._allowedReactions = set.size ? set : null;
+    } catch (_) {
+      this._allowedReactions = null;
+    }
+  }
+
+  /**
+   * Map a WhatsApp reaction emoji to the exact emoticon Telegram accepts, or
+   * null if it isn't an available reaction. Telegram emoticons carry no VS16, so
+   * strip it and match against the cached set (best-effort strip when uncached).
+   */
+  canonicalReaction(emoji) {
+    if (!emoji) return null;
+    const normalized = normalizeReactionEmoji(emoji);
+    if (!this._allowedReactions) return normalized || null;
+    if (this._allowedReactions.has(normalized)) return normalized;
+    if (this._allowedReactions.has(emoji)) return emoji;
+    return null;
   }
 
   /** Resolve the Instinct username to a peer exactly once and pin it. */
@@ -93,20 +140,51 @@ class TelegramRelay {
     return idStr(msg.chatId) === this.pinnedId || idStr(msg.senderId) === this.pinnedId;
   }
 
-  /** Send text to Instinct and only Instinct. Returns the sent message id. */
-  async sendToInstinct(text) {
+  /**
+   * Send text to Instinct and only Instinct. Returns the sent message id.
+   * `replyTo` (a Telegram message id) threads the send as a reply so a WhatsApp
+   * reply preserves its quote relationship on Telegram.
+   */
+  async sendToInstinct(text, { replyTo = null } = {}) {
     if (!this.client) throw new Error('not connected');
     this._assertPinned(this.peer, 'sendToInstinct');
-    const sent = await this.client.sendMessage(this.peer, { message: String(text) });
+    const opts = { message: String(text) };
+    if (replyTo) opts.replyTo = Number(replyTo);
+    const sent = await this.client.sendMessage(this.peer, opts);
     return sent && sent.id != null ? Number(sent.id) : null;
   }
 
   /** Send a local file to Instinct (and only Instinct) with an optional caption. */
-  async sendFileToInstinct(filePath, caption) {
+  async sendFileToInstinct(filePath, caption, { replyTo = null } = {}) {
     if (!this.client) throw new Error('not connected');
     this._assertPinned(this.peer, 'sendFileToInstinct');
-    const sent = await this.client.sendFile(this.peer, { file: filePath, caption: caption || undefined });
+    const opts = { file: filePath, caption: caption || undefined };
+    if (replyTo) opts.replyTo = Number(replyTo);
+    const sent = await this.client.sendFile(this.peer, opts);
     return sent && sent.id != null ? Number(sent.id) : null;
+  }
+
+  /**
+   * React to one of Instinct's messages (and only Instinct's). An empty emoji
+   * clears the reaction. Telegram may reject an emoji that isn't an allowed
+   * reaction in the chat — that rejection propagates so the caller can surface
+   * it (Rule 8).
+   */
+  async reactToInstinct(messageId, emoji) {
+    if (!this.client) throw new Error('not connected');
+    this._assertPinned(this.peer, 'reactToInstinct');
+    let reaction = [];
+    if (emoji) {
+      const canon = this.canonicalReaction(emoji);
+      if (!canon) throw new UnsupportedReactionError(emoji);
+      reaction = [new Api.ReactionEmoji({ emoticon: canon })];
+    }
+    await this.client.invoke(new Api.messages.SendReaction({
+      peer: this.peer,
+      msgId: Number(messageId),
+      reaction,
+    }));
+    return true;
   }
 
   /** Download media from a pinned-peer message to outPath. Returns outPath. */
@@ -174,4 +252,4 @@ class TelegramRelay {
   }
 }
 
-module.exports = { TelegramRelay, NotLoggedInError, idStr };
+module.exports = { TelegramRelay, NotLoggedInError, UnsupportedReactionError, normalizeReactionEmoji, idStr };

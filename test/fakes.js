@@ -9,10 +9,15 @@ function memStore() { return new RelayStore(':memory:'); }
 
 /** Fake TelegramRelay: records sends/clicks, lets tests emit incoming messages. */
 class FakeTg {
-  constructor({ failSend = false } = {}) {
+  constructor({ failSend = false, failReact = false, allowedReactions = null } = {}) {
     this.failSend = failSend;
+    this.failReact = failReact;
+    // When set, a Set of allowed (VS16-free) emoticons; an emoji outside it
+    // throws UNSUPPORTED_REACTION, mirroring TelegramRelay.reactToInstinct.
+    this.allowedReactions = allowedReactions;
     this.sent = [];
     this.clicks = [];
+    this.reactions = [];
     this._onMsg = null;
     this._onEdit = null;
     this.since = [];
@@ -22,13 +27,21 @@ class FakeTg {
   peerLabel() { return 'instinct(bot)'; }
   onMessage(h) { this._onMsg = h; }
   onEdit(h) { this._onEdit = h; }
-  async sendToInstinct(text) {
+  async sendToInstinct(text, { replyTo = null } = {}) {
     if (this.failSend) throw new Error('tg send boom');
     const id = 1000 + this.sent.length;
-    this.sent.push({ text, id });
+    this.sent.push({ text, id, replyTo });
     return id;
   }
-  async sendFileToInstinct(filePath, caption) { if (this.failSend) throw new Error('tg file boom'); this.files = this.files || []; const id = 2000 + this.files.length; this.files.push({ filePath, caption, id }); return id; }
+  async sendFileToInstinct(filePath, caption, { replyTo = null } = {}) { if (this.failSend) throw new Error('tg file boom'); this.files = this.files || []; const id = 2000 + this.files.length; this.files.push({ filePath, caption, id, replyTo }); return id; }
+  async reactToInstinct(msgId, emoji) {
+    if (this.failReact) throw new Error('tg react boom');
+    if (emoji && this.allowedReactions && !this.allowedReactions.has(emoji.replace(/[\u{1F3FB}-\u{1F3FF}️]/gu, ''))) {
+      const e = new Error(`"${emoji}" isn't an available Telegram reaction`); e.code = 'UNSUPPORTED_REACTION'; throw e;
+    }
+    this.reactions.push({ msgId, emoji });
+    return true;
+  }
   async clickButton(msgId, opts) { this.clicks.push({ msgId, opts }); return { ok: true }; }
   async downloadMedia(msg, outPath) { this.downloads = this.downloads || []; this.downloads.push({ id: msg.id, outPath }); return outPath; }
   async getMessagesSince() { return this.since; }

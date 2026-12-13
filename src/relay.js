@@ -33,7 +33,7 @@ class Relay {
 
     this.degraded = false;
     this.lastError = null;
-    this.counts = { tg2wa: 0, wa2tg: 0, skipped: 0, failed: 0, observed: 0 };
+    this.counts = { tg2wa: 0, wa2tg: 0, skipped: 0, failed: 0, observed: 0, reactions: 0 };
 
     this._latestTg = new Map();  // tgId -> latest message object (for settle re-render)
     this._editCount = new Map(); // tgId -> number of updates seen
@@ -213,6 +213,14 @@ class Relay {
     const hasMedia = !!(m.mediaPath && this.config.features.media);
     if (!body && !hasMedia) { this.counts.skipped += 1; return 'skip_empty'; }
 
+    // Reply threading: if this WhatsApp message quotes another, send it on
+    // Telegram as a reply to the mapped Telegram message. Unmapped quote (e.g.
+    // a pre-relay message, or a split message's earlier chunk) -> send normally.
+    let replyTo = null;
+    if (m.quotedStanza) {
+      try { replyTo = this.store.tgIdForWaStanza(m.quotedStanza); } catch (_) { replyTo = null; }
+    }
+
     // Idempotency: one relay per WhatsApp message id.
     const srcId = m.msgId || `${m.senderPhone}:${m.timestamp}`;
     const claim = this.store.claim(WA2TG, srcId, { note: m.type || 'chat' });
@@ -237,13 +245,14 @@ class Relay {
       if (hasMedia) {
         // WA→TG media: send the archived file (the listener downloaded it and
         // passed the local path); any text is the caption.
-        destId = await this.tg.sendFileToInstinct(m.mediaPath, body);
-        this.logger.log(`[relay] WA→TG sent media (${m.type || 'file'})`);
+        destId = await this.tg.sendFileToInstinct(m.mediaPath, body, { replyTo });
+        this.logger.log(`[relay] WA→TG sent media (${m.type || 'file'})${replyTo ? ` reply→tg#${replyTo}` : ''}`);
       } else if (buttonChoice) {
         await this.tg.clickButton(this._lastButtons.tgMsgId, { index: buttonChoice.number - 1, text: buttonChoice.text });
         this.logger.log(`[relay] WA→TG clicked button "${buttonChoice.text}"`);
       } else {
-        destId = await this.tg.sendToInstinct(body);
+        destId = await this.tg.sendToInstinct(body, { replyTo });
+        if (replyTo) this.logger.log(`[relay] WA→TG reply→tg#${replyTo}`);
       }
       this.store.markSent(WA2TG, srcId, destId);
       this.counts.wa2tg += 1;
@@ -255,6 +264,61 @@ class Relay {
       try { await this.wa.sendText(`⚠️ couldn't deliver that to Instinct: ${e.message}`); } catch (_) {}
       this.logger.error(`[relay] WA→TG FAILED: ${e.message}`);
       return 'failed';
+    }
+  }
+
+  /**
+   * Handle a WhatsApp reaction forwarded by the listener. `m` carries
+   * { stanza, emoji, fromMe, senderPhone, senderLid }. An empty emoji clears the
+   * reaction. Mirrors the relay's reaction onto the mapped Telegram message.
+   */
+  async handleWaReaction(m) {
+    // Rule 4: only my reactions. (Reactions I place on the listener's own posts
+    // still arrive as my reaction, so don't gate on fromMe of the target.)
+    const mine = last9(m.senderPhone) && last9(m.senderPhone) === last9(this.config.whatsapp.ownerPhone);
+    if (!mine) {
+      this.counts.skipped += 1;
+      this.logger.log(`[relay] reaction skip: sender not me (lid=${m.senderLid ? 'yes' : 'no'})`);
+      return 'skip_not_me';
+    }
+    if (!m.stanza) { this.counts.skipped += 1; return 'skip_no_target'; }
+
+    if (!this.config.relayWaToTg) {
+      this.counts.observed += 1;
+      this.logger.log(`[relay][observe] reaction ${m.emoji || '(removed)'} would relay to Telegram`);
+      return 'observe';
+    }
+
+    const tgId = this.store.tgIdForWaStanza(m.stanza);
+    if (!tgId) {
+      // Reacted on a message we have no Telegram mapping for (pre-relay, or a
+      // split message's earlier chunk). Nothing to mirror; log and move on.
+      this.counts.skipped += 1;
+      this.logger.log('[relay] reaction skip: no Telegram mapping for target');
+      return 'skip_unmapped';
+    }
+
+    try {
+      await this.tg.reactToInstinct(tgId, m.emoji || '');
+      this.counts.reactions += 1;
+      this.logger.log(`[relay] WA→TG reaction ${m.emoji || '(removed)'} on tg#${tgId}`);
+      return 'reacted';
+    } catch (e) {
+      // Not a system failure: Telegram simply has no such reaction. Tell me once,
+      // gently, and don't inflate the failure count.
+      if (e.code === 'UNSUPPORTED_REACTION') {
+        this.logger.log(`[relay] reaction ${m.emoji} not an available Telegram reaction`);
+        try { await this.wa.sendText(`ℹ️ ${m.emoji} isn't one of Telegram's reactions, so Instinct won't see it. Telegram only allows a fixed set (👍 ❤ 🔥 😁 …).`); } catch (_) {}
+        return 'react_unsupported';
+      }
+      this.counts.failed += 1;
+      // Rule 8: make a real failure visible — but only when adding a reaction
+      // (clearing one failing quietly isn't worth a group notice).
+      if (m.emoji) {
+        try { await this.wa.sendText(`⚠️ couldn't relay your ${m.emoji} reaction to Instinct: ${e.message}`); } catch (_) {}
+      }
+      this.logger.error(`[relay] WA→TG reaction FAILED: ${e.message}`);
+      return 'react_failed';
     }
   }
 
